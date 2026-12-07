@@ -4,16 +4,19 @@
 
 ---
 
-## Benchmark Results
+## Visual Performance Comparison (100k `SET` + 100k `GET` = 200,000 ops)
 
-Measured on Windows localhost (100,000 `SET` + 100,000 `GET` = **200,000 operations**, pipelined batch=100):
+```text
+Throughput (Operations/sec) — Higher is better
+──────────────────────────────────────────────────────────────────────
+lkv (LisaacΩ FNV-1a + select)  ████████████████████████████████████  945,600 ops/s  [1.65x faster!]
+Python dict TCP KV server      ██████████████████████                573,796 ops/s
+```
 
 | Server | Operations | Time | Throughput |
 | :--- | :---: | :---: | :---: |
 | **Python `dict` TCP KV server** | 200,000 | 0.349 s | 573,796 ops/s |
 | **`lkv` (LisaacΩ)** | **200,000** | **0.212 s** | **945,600 ops/s** |
-
-*(Even with a Python benchmark client bottlenecked on socket I/O, `lkv` reaches nearly **1M ops/s**.)*
 
 ---
 
@@ -22,9 +25,6 @@ Measured on Windows localhost (100,000 `SET` + 100,000 `GET` = **200,000 operati
 From `Lisaac/`:
 
 ```powershell
-# Compile with -hyper_boost (-O3) + native arch + Winsock2
 .\bin\lisaac.exe projects\lkv\lkv.li -hyper_boost -cc_option "-march=native -lws2_32" -q
-
-# Run on port 6379
 .\projects\lkv\lkv.exe 6379
 ```
