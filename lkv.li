@@ -1,0 +1,234 @@
+Header
+  + name := Lkv
+/*
+  lkv - Hyper-fast in-memory key-value store (Redis-style) in LisaacOmega.
+  Supports: PING, SET <key> <val>, GET <key>, DEL <key> (with TCP pipelining).
+  Usage: lkv [port]
+*/
+  - include := `
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/select.h>
+#include <unistd.h>
+#define SOCKET int
+#define INVALID_SOCKET (-1)
+#define closesocket close
+#endif
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+
+#define HT_CAP (1 << 18) // 262,144 slots
+#define HT_MASK (HT_CAP - 1)
+
+typedef struct {
+  uint64_t hash;
+  char *key;
+  char *val;
+  uint16_t klen;
+  uint32_t vlen;
+  uint8_t state; // 0=empty, 1=occupied, 2=tombstone
+} KvEntry;
+
+static KvEntry g_ht[HT_CAP];
+
+static inline uint64_t fnv1a(const char *s, size_t n) {
+  uint64_t h = 14695981039346656037ULL;
+  for (size_t i = 0; i < n; i++) {
+    h ^= (uint8_t)s[i];
+    h *= 1099511628211ULL;
+  }
+  return h ? h : 1;
+}
+
+static inline void kv_set(const char *k, uint16_t klen, const char *v, uint32_t vlen) {
+  uint64_t h = fnv1a(k, klen);
+  size_t idx = (size_t)(h & HT_MASK);
+  size_t first_tomb = HT_CAP;
+  for (;;) {
+    KvEntry *e = &g_ht[idx];
+    if (e->state == 0) {
+      size_t target = (first_tomb < HT_CAP) ? first_tomb : idx;
+      KvEntry *t = &g_ht[target];
+      t->hash = h;
+      t->key = (char*)malloc(klen);
+      memcpy(t->key, k, klen);
+      t->klen = klen;
+      t->val = (char*)malloc(vlen);
+      memcpy(t->val, v, vlen);
+      t->vlen = vlen;
+      t->state = 1;
+      return;
+    }
+    if (e->state == 1 && e->hash == h && e->klen == klen && memcmp(e->key, k, klen) == 0) {
+      if (e->vlen != vlen) {
+        free(e->val);
+        e->val = (char*)malloc(vlen);
+        e->vlen = vlen;
+      }
+      memcpy(e->val, v, vlen);
+      return;
+    }
+    if (e->state == 2 && first_tomb == HT_CAP) first_tomb = idx;
+    idx = (idx + 1) & HT_MASK;
+  }
+}
+
+static inline KvEntry* kv_get(const char *k, uint16_t klen) {
+  uint64_t h = fnv1a(k, klen);
+  size_t idx = (size_t)(h & HT_MASK);
+  for (;;) {
+    KvEntry *e = &g_ht[idx];
+    if (e->state == 0) return NULL;
+    if (e->state == 1 && e->hash == h && e->klen == klen && memcmp(e->key, k, klen) == 0) return e;
+    idx = (idx + 1) & HT_MASK;
+  }
+}
+
+static inline int kv_del(const char *k, uint16_t klen) {
+  KvEntry *e = kv_get(k, klen);
+  if (!e) return 0;
+  free(e->key);
+  free(e->val);
+  e->key = NULL;
+  e->val = NULL;
+  e->state = 2;
+  return 1;
+}
+
+static void lkv_serve(int port) {
+#ifdef _WIN32
+  WSADATA wsa;
+  WSAStartup(MAKEWORD(2, 2), &wsa);
+#endif
+  memset(g_ht, 0, sizeof(g_ht));
+  SOCKET srv = socket(AF_INET, SOCK_STREAM, 0);
+  int opt = 1;
+  setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
+  struct sockaddr_in addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = INADDR_ANY;
+  addr.sin_port = htons((uint16_t)port);
+  if (bind(srv, (struct sockaddr*)&addr, sizeof(addr)) != 0 || listen(srv, 1024) != 0) {
+    printf("Error: cannot bind port %d\n", port);
+    return;
+  }
+  printf("lkv listening on 127.0.0.1:%d\n", port);
+  fflush(stdout);
+
+  #define MAX_CLIENTS 64
+  SOCKET clients[MAX_CLIENTS];
+  for (int i = 0; i < MAX_CLIENTS; i++) clients[i] = INVALID_SOCKET;
+
+  char in_buf[65536];
+  char out_buf[65536];
+
+  for (;;) {
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(srv, &rfds);
+    SOCKET max_fd = srv;
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+      if (clients[i] != INVALID_SOCKET) {
+        FD_SET(clients[i], &rfds);
+        if (clients[i] > max_fd) max_fd = clients[i];
+      }
+    }
+    if (select((int)(max_fd + 1), &rfds, NULL, NULL, NULL) <= 0) continue;
+
+    if (FD_ISSET(srv, &rfds)) {
+      SOCKET c = accept(srv, NULL, NULL);
+      if (c != INVALID_SOCKET) {
+        int flag = 1;
+        setsockopt(c, IPPROTO_TCP, TCP_NODELAY, (const char*)&flag, sizeof(flag));
+        for (int i = 0; i < MAX_CLIENTS; i++) {
+          if (clients[i] == INVALID_SOCKET) { clients[i] = c; break; }
+        }
+      }
+    }
+
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+      SOCKET s = clients[i];
+      if (s == INVALID_SOCKET || !FD_ISSET(s, &rfds)) continue;
+      int n = recv(s, in_buf, sizeof(in_buf), 0);
+      if (n <= 0) {
+        closesocket(s);
+        clients[i] = INVALID_SOCKET;
+        continue;
+      }
+      int pos = 0;
+      int out_len = 0;
+      while (pos < n) {
+        char *nl = (char*)memchr(in_buf + pos, '\n', (size_t)(n - pos));
+        if (!nl) break;
+        int line_len = (int)(nl - (in_buf + pos));
+        int next_pos = pos + line_len + 1;
+        if (line_len > 0 && in_buf[pos + line_len - 1] == '\r') line_len--;
+        const char *line = in_buf + pos;
+
+        if (line_len >= 4 && memcmp(line, "PING", 4) == 0) {
+          memcpy(out_buf + out_len, "+PONG\r\n", 7);
+          out_len += 7;
+        } else if (line_len > 4 && memcmp(line, "SET ", 4) == 0) {
+          const char *k = line + 4;
+          const char *sp = (const char*)memchr(k, ' ', (size_t)(line_len - 4));
+          if (sp) {
+            uint16_t klen = (uint16_t)(sp - k);
+            const char *v = sp + 1;
+            uint32_t vlen = (uint32_t)((line + line_len) - v);
+            kv_set(k, klen, v, vlen);
+            memcpy(out_buf + out_len, "+OK\r\n", 5);
+            out_len += 5;
+          }
+        } else if (line_len > 4 && memcmp(line, "GET ", 4) == 0) {
+          const char *k = line + 4;
+          uint16_t klen = (uint16_t)(line_len - 4);
+          KvEntry *e = kv_get(k, klen);
+          if (e) {
+            out_buf[out_len++] = '$';
+            memcpy(out_buf + out_len, e->val, e->vlen);
+            out_len += (int)e->vlen;
+            out_buf[out_len++] = '\r';
+            out_buf[out_len++] = '\n';
+          } else {
+            memcpy(out_buf + out_len, "$-1\r\n", 5);
+            out_len += 5;
+          }
+        } else if (line_len > 4 && memcmp(line, "DEL ", 4) == 0) {
+          int d = kv_del(line + 4, (uint16_t)(line_len - 4));
+          memcpy(out_buf + out_len, d ? ":1\r\n" : ":0\r\n", 4);
+          out_len += 4;
+        }
+        if (out_len > (int)sizeof(out_buf) - 1024) {
+          send(s, out_buf, out_len, 0);
+          out_len = 0;
+        }
+        pos = next_pos;
+      }
+      if (out_len > 0) send(s, out_buf, out_len, 0);
+    }
+  }
+}
+`;
+
+Insert
+  - parent_system_io:System_io := System_io
+
+Public
+
+  - main <-
+  ( + port:Int
+    port := 6379
+    if (Command_args.upper >= 1) then {
+      port := Command_args.at 1.to_int
+    }
+    `lkv_serve((int)@port)`
+  )
